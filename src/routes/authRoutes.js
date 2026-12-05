@@ -5,8 +5,13 @@ const router = express.Router();
 
 const authController = require("../controllers/authController");
 const authenticate = require("../middleware/authenticate");
-const authRateLimiter = require("../middleware/authRateLimiter");
 const requireTrustedOrigin = require("../middleware/requireTrustedOrigin");
+
+const {
+  loginRateLimiter,
+  registerRateLimiter,
+  refreshRateLimiter,
+} = require("../middleware/authRateLimiter");
 
 const {
   registerSchema,
@@ -16,14 +21,14 @@ const {
 
 router.post(
   "/register",
-  authRateLimiter,
+  registerRateLimiter,
   validate(registerSchema),
   authController.register
 );
 
 router.post(
   "/login",
-  authRateLimiter,
+  loginRateLimiter,
   validate(loginSchema),
   authController.login
 );
@@ -31,7 +36,7 @@ router.post(
 router.post(
   "/refresh",
   requireTrustedOrigin,
-  authRateLimiter,
+  refreshRateLimiter,
   authController.refresh
 );
 
