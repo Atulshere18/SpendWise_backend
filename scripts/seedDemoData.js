@@ -188,7 +188,7 @@ const seedDemoData = async () => {
     description: "Demo savings target for a new laptop",
     currency: "INR",
     targetAmountMinor: 8500000,
-    targetDate: new Date(year, month + 2, 1),
+    targetDate: new Date(year, month + 1, 1),
   });
 
   await savingsGoalService.contributeToSavingsGoal(
@@ -207,7 +207,7 @@ const seedDemoData = async () => {
     description: "Demo savings target for a short trip",
     currency: "INR",
     targetAmountMinor: 3000000,
-    targetDate: new Date(year, month + 1, 1),
+    targetDate: new Date(year, month + 2, 1),
   });
 
   const recurringStart = new Date(today);
