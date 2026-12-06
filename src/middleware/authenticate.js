@@ -1,4 +1,3 @@
-
 const User = require("../models/User");
 const { verifyAccessToken } = require("../utils/tokenUtils");
 
@@ -46,13 +45,22 @@ const authenticate = async (req, res, next) => {
       });
     }
 
+    // Keep both names available: the dashboard uses req.auth, while the
+    // finance module controllers use req.user. Both are derived from the
+    // same verified token and active database session.
     req.auth = {
       userId: payload.userId,
       mongoUserId: payload.sub,
       sessionId: payload.sid,
     };
 
-    next();
+    req.user = {
+      userId: payload.userId,
+      mongoUserId: payload.sub,
+      sessionId: payload.sid,
+    };
+
+    return next();
   } catch (error) {
     if (error.status) {
       return res.status(error.status).json({
