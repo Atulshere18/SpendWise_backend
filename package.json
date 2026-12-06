@@ -8,7 +8,8 @@
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
     "test:watch": "jest --watch",
-    "verify:models": "node scripts/verifyModels.js"
+    "verify:models": "node scripts/verifyModels.js",
+    "seed:demo": "node scripts/seedDemoData.js"
   },
   "keywords": [],
   "author": "",
