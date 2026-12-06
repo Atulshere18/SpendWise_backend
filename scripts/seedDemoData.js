@@ -1,7 +1,7 @@
-
 require("dotenv").config();
 
 const mongoose = require("mongoose");
+const connectDB = require("../src/config/db");
 
 const User = require("../src/models/User");
 const Account = require("../src/models/Account");
@@ -9,658 +9,244 @@ const Transaction = require("../src/models/Transaction");
 const Budget = require("../src/models/Budget");
 const RecurringTransaction = require("../src/models/RecurringTransaction");
 const SavingsGoal = require("../src/models/SavingsGoal");
-const Counter = require("../src/models/Counter");
+const SavingsGoalAllocation = require("../src/models/SavingsGoalAllocation");
+
+const accountService = require("../src/services/accountService");
+const transactionService = require("../src/services/transactionService");
+const budgetService = require("../src/services/budgetService");
+const recurringTransactionService = require("../src/services/recurringTransactionService");
+const savingsGoalService = require("../src/services/savingsGoalService");
 
 const {
-  TRANSACTION_TYPE,
-  CATEGORY_TYPE,
-  CATEGORY_SOURCE,
   ACCOUNT_TYPE,
-  ACCOUNT_CLASS,
-  ACCOUNT_STATUS,
-  STATUS,
+  TRANSACTION_TYPE,
   BUDGET_TYPE,
   RECURRENCE_FREQUENCY,
-  RECURRING_STATUS,
 } = require("../src/constants/codes");
 
-const { DEFAULT_CATEGORIES } = require("../src/constants/categories");
+const daysAgo = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
-// Change these names if your services use different Counter sequence names.
-const SEQUENCES = {
-  account: process.env.SEED_ACCOUNT_SEQUENCE || "accounts",
-  transaction: process.env.SEED_TRANSACTION_SEQUENCE || "transactions",
-  budget: process.env.SEED_BUDGET_SEQUENCE || "budgets",
-  recurring: process.env.SEED_RECURRING_SEQUENCE || "recurringTransactions",
-  goal: process.env.SEED_GOAL_SEQUENCE || "savingsGoals",
-};
-
-const INR = "INR";
-const SEED_VERSION = "spendwise-demo-v1";
-
-const toMinor = (rupees) => Math.round(rupees * 100);
-
-const dateAt = (year, month, day) =>
-  new Date(year, month, day, 12, 0, 0);
-
-const category = (name, type) => {
-  const result = DEFAULT_CATEGORIES.find(
-    (item) => item.name === name && item.type === type
-  );
-
-  if (!result) {
-    throw new Error(`Default category not found: ${name}`);
+const seedDemoData = async () => {
+  if (process.env.SEED_DEMO_DATA !== "true") {
+    throw new Error(
+      "Demo seed blocked. Set SEED_DEMO_DATA=true to explicitly enable it."
+    );
   }
 
-  return result;
-};
-
-// Synchronize the counter with the highest existing ID,
-// then atomically generate the next ID.
-async function nextId(sequenceName, Model, field) {
-  const highest = await Model.findOne({})
-    .sort({ [field]: -1 })
-    .select(field)
-    .lean();
-
-  await Counter.updateOne(
-    { _id: sequenceName },
-    {
-      $max: {
-        sequenceValue: highest?.[field] || 0,
-      },
-    },
-    { upsert: true }
-  );
-
-  const counter = await Counter.findOneAndUpdate(
-    { _id: sequenceName },
-    { $inc: { sequenceValue: 1 } },
-    {
-      new: true,
-      upsert: true,
-      setDefaultsOnInsert: true,
-    }
-  );
-
-  return counter.sequenceValue;
-}
-
-async function main() {
-  const mongoUri = process.env.MONGODB_URI || process.env.MONGO_URI;
-  const email = (process.env.SEED_USER_EMAIL || "")
-    .trim()
-    .toLowerCase();
-
-  if (!mongoUri) {
-    throw new Error("MONGODB_URI is missing in .env");
-  }
+  const email = process.env.DEMO_USER_EMAIL?.trim().toLowerCase();
 
   if (!email) {
-    throw new Error("SEED_USER_EMAIL is missing in .env");
+    throw new Error(
+      "Set DEMO_USER_EMAIL to an existing, dedicated demo user's email."
+    );
   }
 
-  await mongoose.connect(mongoUri);
-  console.log("MongoDB connected.");
+  await connectDB();
 
-  const user = await User.findOne({ email });
+  const user = await User.findOne({ email }).select("userId name email").lean();
 
   if (!user) {
-    throw new Error(`User not found: ${email}`);
+    throw new Error(
+      `No SpendWise user exists for ${email}. Register a dedicated demo user in the app first.`
+    );
   }
 
-  const markerCollection =
-    mongoose.connection.collection("spendwise_seed_runs");
+  const counts = await Promise.all([
+    Account.countDocuments({ userId: user.userId }),
+    Transaction.countDocuments({ userId: user.userId }),
+    Budget.countDocuments({ userId: user.userId }),
+    RecurringTransaction.countDocuments({ userId: user.userId }),
+    SavingsGoal.countDocuments({ userId: user.userId }),
+    SavingsGoalAllocation.countDocuments({ userId: user.userId }),
+  ]);
 
-  const markerId = `${SEED_VERSION}:${user.userId}`;
+  const existing = {
+    accounts: counts[0],
+    transactions: counts[1],
+    budgets: counts[2],
+    recurringTransactions: counts[3],
+    savingsGoals: counts[4],
+    savingsGoalAllocations: counts[5],
+  };
 
-  const alreadySeeded = await markerCollection.findOne({
-    _id: markerId,
-  });
+  const existingCollections = Object.entries(existing)
+    .filter(([, count]) => count > 0)
+    .map(([name, count]) => `${name}=${count}`);
 
-  if (alreadySeeded) {
-    console.log("Demo data already exists. Skipping seed.");
-    return;
+  if (existingCollections.length > 0) {
+    throw new Error(
+      [
+        "Refusing to mix demo records with existing finance data.",
+        `User: ${email} (userId ${user.userId})`,
+        `Existing records: ${existingCollections.join(", ")}.`,
+        "Use a separate, dedicated demo account with empty finance collections.",
+      ].join(" ")
+    );
   }
 
   const now = new Date();
-  const openingDate = new Date(
-    now.getFullYear(),
-    now.getMonth() - 7,
-    1,
-    12
-  );
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-  // --------------------------------------------------
-  // 1. ACCOUNTS
-  // --------------------------------------------------
+  console.log(`Seeding isolated demo data for ${email} (userId ${user.userId})...`);
 
-const accountSpecs = [
-  {
-    name: "Main Bank Account",
+  const bank = await accountService.createAccount(user.userId, {
+    name: "Primary Bank",
     accountType: ACCOUNT_TYPE.BANK,
-    accountClass: ACCOUNT_CLASS.ASSET,
-    openingBalanceMinor: 5000000,
-  },
-  {
-    name: "Cash Wallet",
-    accountType: ACCOUNT_TYPE.CASH,
-    accountClass: ACCOUNT_CLASS.ASSET,
-    openingBalanceMinor: 500000,
-  },
-  {
-    name: "Savings Account",
-    accountType: ACCOUNT_TYPE.SAVINGS,
-    accountClass: ACCOUNT_CLASS.ASSET,
-    openingBalanceMinor: 10000000,
-  },
-  {
-    name: "Credit Card",
-    accountType: ACCOUNT_TYPE.CREDIT_CARD,
-    accountClass: ACCOUNT_CLASS.LIABILITY,
-    openingBalanceMinor: 0,
-  },
-];
+    currency: "INR",
+    openingBalanceMinor: 3000000,
+    openingDate: daysAgo(30),
+  });
 
-  const accounts = [];
+  const wallet = await accountService.createAccount(user.userId, {
+    name: "Daily Wallet",
+    accountType: ACCOUNT_TYPE.WALLET,
+    currency: "INR",
+    openingBalanceMinor: 150000,
+    openingDate: daysAgo(20),
+  });
 
-  for (const item of accountSpecs) {
-    const accountId = await nextId(
-      SEQUENCES.account,
-      Account,
-      "accountId"
-    );
-
-    accounts.push({
-      accountId,
-      userId: user.userId,
-      name: item.name,
-      nameNormalized: item.name.toLowerCase(),
-      accountType: item.accountType,
-      currency: INR,
-      openingBalanceMinor: item.openingBalanceMinor,
-      openingDate,
-      status: ACCOUNT_STATUS.ACTIVE,
-    });
-  }
-
-  await Account.insertMany(accounts);
-
-  const bank = accounts[0];
-  const cash = accounts[1];
-  const savings = accounts[2];
-  const card = accounts[3];
-
-  console.log("Accounts created.");
-
-  // --------------------------------------------------
-  // 2. TRANSACTION HELPERS
-  // --------------------------------------------------
-
-  const transactions = [];
-
-  async function addTransaction({
-    type,
-    amount,
-    account,
-    categoryName,
-    categoryType,
-    date,
-    note,
-    originalTransactionId,
-  }) {
-    const amountMinor = toMinor(amount);
-    const selectedCategory = category(categoryName, categoryType);
-
-    let balanceDeltaMinor;
-
-    if (type === TRANSACTION_TYPE.INCOME ||
-        type === TRANSACTION_TYPE.REFUND) {
-      balanceDeltaMinor =
-        account.accountClass === ACCOUNT_CLASS.LIABILITY
-          ? -amountMinor
-          : amountMinor;
-    } else {
-      balanceDeltaMinor =
-        account.accountClass === ACCOUNT_CLASS.LIABILITY
-          ? amountMinor
-          : -amountMinor;
-    }
-
-    const transactionId = await nextId(
-      SEQUENCES.transaction,
-      Transaction,
-      "transactionId"
-    );
-
-    const transaction = {
-      transactionId,
-      userId: user.userId,
-      type,
-      amountMinor,
-      currency: INR,
-      categoryId: selectedCategory.categoryId,
-      categoryType,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      postings: [
-        {
-          accountId: account.accountId,
-          accountClass: account.accountClass,
-          currency: INR,
-          amountMinor,
-          balanceDeltaMinor,
-        },
-      ],
-      note,
-      date,
-      status: STATUS.ACTIVE,
-      refundedAmountMinor: 0,
-    };
-
-    if (originalTransactionId != null) {
-      transaction.originalTransactionId = originalTransactionId;
-    }
-
-    transactions.push(transaction);
-
-    return transaction;
-  }
-
-  async function addTransfer(amount, from, to, date, note) {
-    const amountMinor = toMinor(amount);
-
-    const transactionId = await nextId(
-      SEQUENCES.transaction,
-      Transaction,
-      "transactionId"
-    );
-
-    transactions.push({
-      transactionId,
-      userId: user.userId,
-      type: TRANSACTION_TYPE.TRANSFER,
-      amountMinor,
-      currency: INR,
-      postings: [
-        {
-          accountId: from.accountId,
-          accountClass: from.accountClass,
-          currency: INR,
-          amountMinor,
-          balanceDeltaMinor: -amountMinor,
-        },
-        {
-          accountId: to.accountId,
-          accountClass: to.accountClass,
-          currency: INR,
-          amountMinor,
-          balanceDeltaMinor: amountMinor,
-        },
-      ],
-      note,
-      date,
-      status: STATUS.ACTIVE,
-      refundedAmountMinor: 0,
-    });
-  }
-
-  // --------------------------------------------------
-  // 3. SIX MONTHS + CURRENT MONTH TRANSACTIONS
-  // --------------------------------------------------
-
-  const monthlyExpenses = [
-    [4200, 1800, 2600, 1200, 900],
-    [5100, 2200, 3400, 1400, 750],
-    [3900, 1600, 2800, 1100, 1200],
-    [4700, 2400, 3100, 1300, 850],
-    [5600, 1900, 3600, 1500, 1000],
-    [4400, 2100, 2900, 1250, 950],
-    [4800, 1700, 3300, 1350, 1100],
-  ];
-
-  const expenseCategories = [
-    "Food",
-    "Travel",
-    "Shopping",
-    "Bills",
-    "Entertainment",
-  ];
-
-  for (let offset = 6; offset >= 0; offset--) {
-    const year = now.getFullYear();
-    const month = now.getMonth() - offset;
-
-    const monthDate = new Date(year, month, 1, 12);
-    const y = monthDate.getFullYear();
-    const m = monthDate.getMonth();
-
-    // Salary
-    await addTransaction({
+  const transactions = [
+    {
       type: TRANSACTION_TYPE.INCOME,
-      amount: 45000 + ((6 - offset) % 3) * 2500,
-      account: bank,
-      categoryName: "Salary",
-      categoryType: CATEGORY_TYPE.INCOME,
-      date: dateAt(y, m, 1),
-      note: "Monthly salary",
+      amountMinor: 7500000,
+      accountId: bank.accountId,
+      categoryId: 101,
+      categorySource: 0,
+      note: "Demo · Monthly salary",
+      date: daysAgo(5),
+    },
+    {
+      type: TRANSACTION_TYPE.EXPENSE,
+      amountMinor: 125000,
+      accountId: bank.accountId,
+      categoryId: 1,
+      categorySource: 0,
+      note: "Demo · Grocery shopping",
+      date: daysAgo(4),
+    },
+    {
+      type: TRANSACTION_TYPE.EXPENSE,
+      amountMinor: 65000,
+      accountId: wallet.accountId,
+      categoryId: 2,
+      categorySource: 0,
+      note: "Demo · Local travel",
+      date: daysAgo(3),
+    },
+    {
+      type: TRANSACTION_TYPE.EXPENSE,
+      amountMinor: 245000,
+      accountId: bank.accountId,
+      categoryId: 3,
+      categorySource: 0,
+      note: "Demo · Household purchase",
+      date: daysAgo(2),
+    },
+    {
+      type: TRANSACTION_TYPE.EXPENSE,
+      amountMinor: 185000,
+      accountId: bank.accountId,
+      categoryId: 4,
+      categorySource: 0,
+      note: "Demo · Electricity and internet",
+      date: daysAgo(1),
+    },
+  ];
+
+  for (const item of transactions) {
+    const { type, ...data } = item;
+
+    await transactionService.createTransaction(user.userId, {
+      ...data,
+      type,
+      currency: "INR",
     });
-
-    // Freelance income in alternating months
-    if (offset % 2 === 0) {
-      await addTransaction({
-        type: TRANSACTION_TYPE.INCOME,
-        amount: 3500 + offset * 150,
-        account: bank,
-        categoryName: "Freelance",
-        categoryType: CATEGORY_TYPE.INCOME,
-        date: dateAt(y, m, 18),
-        note: "Freelance project payment",
-      });
-    }
-
-    // Expenses
-    for (let i = 0; i < expenseCategories.length; i++) {
-      const account =
-        i === 2 ? card : i === 1 ? cash : bank;
-
-      await addTransaction({
-        type: TRANSACTION_TYPE.EXPENSE,
-        amount: monthlyExpenses[6 - offset][i],
-        account,
-        categoryName: expenseCategories[i],
-        categoryType: CATEGORY_TYPE.EXPENSE,
-        date: dateAt(y, m, [4, 8, 12, 16, 22][i]),
-        note: `${expenseCategories[i]} expense`,
-      });
-    }
-
-    // Savings transfer
-    await addTransfer(
-      5000,
-      bank,
-      savings,
-      dateAt(y, m, 25),
-      "Monthly savings transfer"
-    );
   }
 
-  // --------------------------------------------------
-  // 4. PARTIAL REFUND
-  // --------------------------------------------------
+  await budgetService.createBudget(user.userId, {
+    budgetType: BUDGET_TYPE.OVERALL,
+    currency: "INR",
+    amountMinor: 4500000,
+    periodYear: year,
+    periodMonth: month,
+  });
 
-  const originalExpense = transactions.find(
-    (tx) =>
-      tx.type === TRANSACTION_TYPE.EXPENSE &&
-      tx.note === "Shopping expense"
+  await budgetService.createBudget(user.userId, {
+    budgetType: BUDGET_TYPE.CATEGORY,
+    categoryId: 1,
+    categorySource: 0,
+    currency: "INR",
+    amountMinor: 1000000,
+    periodYear: year,
+    periodMonth: month,
+  });
+
+  const laptopGoal = await savingsGoalService.createSavingsGoal(user.userId, {
+    name: "New laptop",
+    description: "Demo savings target for a new laptop",
+    currency: "INR",
+    targetAmountMinor: 8500000,
+    targetDate: new Date(year, month + 1, 1),
+  });
+
+  await savingsGoalService.contributeToSavingsGoal(
+    user.userId,
+    laptopGoal.goalId,
+    {
+      accountId: bank.accountId,
+      amountMinor: 1800000,
+      note: "Demo · Initial laptop savings",
+      date: daysAgo(2),
+    }
   );
 
-  if (originalExpense) {
-    const refundAmountMinor = Math.min(
-      toMinor(500),
-      originalExpense.amountMinor
-    );
+  await savingsGoalService.createSavingsGoal(user.userId, {
+    name: "Weekend getaway",
+    description: "Demo savings target for a short trip",
+    currency: "INR",
+    targetAmountMinor: 3000000,
+    targetDate: new Date(year, month + 2, 1),
+  });
 
-    originalExpense.refundedAmountMinor = refundAmountMinor;
+  const recurringStart = new Date(today);
+  recurringStart.setDate(Math.max(1, today.getDate() - 1));
 
-    const refundAccount = accounts.find(
-      (account) =>
-        account.accountId === originalExpense.postings[0].accountId
-    );
+  await recurringTransactionService.createRecurringTransaction(user.userId, {
+    transactionType: TRANSACTION_TYPE.EXPENSE,
+    amountMinor: 49900,
+    currency: "INR",
+    accountId: bank.accountId,
+    categoryId: 9,
+    categorySource: 0,
+    note: "Demo · Monthly streaming subscription",
+    frequency: RECURRENCE_FREQUENCY.MONTHLY,
+    interval: 1,
+    startDate: recurringStart,
+    endDate: null,
+    timezone: "Asia/Kolkata",
+    dayOfMonth: 15,
+  });
 
-    const refundId = await nextId(
-      SEQUENCES.transaction,
-      Transaction,
-      "transactionId"
-    );
-
-    transactions.push({
-      transactionId: refundId,
-      userId: user.userId,
-      type: TRANSACTION_TYPE.REFUND,
-      amountMinor: refundAmountMinor,
-      currency: INR,
-      categoryId: originalExpense.categoryId,
-      categoryType: CATEGORY_TYPE.EXPENSE,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      postings: [
-        {
-          accountId: refundAccount.accountId,
-          accountClass: refundAccount.accountClass,
-          currency: INR,
-          amountMinor: refundAmountMinor,
-          balanceDeltaMinor: refundAccount.accountClass ===
-            ACCOUNT_CLASS.LIABILITY
-              ? -refundAmountMinor
-              : refundAmountMinor,
-        },
-      ],
-      note: "Partial shopping refund",
-      date: new Date(
-        originalExpense.date.getTime() + 3 * 86400000
-      ),
-      originalTransactionId: originalExpense.transactionId,
-      status: STATUS.ACTIVE,
-      refundedAmountMinor: 0,
-    });
-  }
-
-  await Transaction.insertMany(transactions);
-
-  console.log(`${transactions.length} transactions created.`);
-
-  // --------------------------------------------------
-  // 5. BUDGETS
-  // --------------------------------------------------
-
-  const budgetSpecs = [
-    {
-      budgetType: BUDGET_TYPE.OVERALL,
-      amountMinor: toMinor(30000),
-    },
-    ...[
-      ["Food", 8000],
-      ["Travel", 5000],
-      ["Shopping", 6000],
-      ["Bills", 4500],
-      ["Entertainment", 2500],
-    ].map(([name, amount]) => ({
-      budgetType: BUDGET_TYPE.CATEGORY,
-      categoryId: category(name, CATEGORY_TYPE.EXPENSE).categoryId,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      amountMinor: toMinor(amount),
-    })),
-  ];
-
-  const budgets = [];
-
-  for (const spec of budgetSpecs) {
-    budgets.push({
-      budgetId: await nextId(
-        SEQUENCES.budget,
-        Budget,
-        "budgetId"
-      ),
-      userId: user.userId,
-      ...spec,
-      currency: INR,
-      periodYear: now.getFullYear(),
-      periodMonth: now.getMonth() + 1,
-      status: STATUS.ACTIVE,
-    });
-  }
-
-  await Budget.insertMany(budgets);
-
-  // --------------------------------------------------
-  // 6. RECURRING TRANSACTIONS
-  // --------------------------------------------------
-
-  const recurringSpecs = [
-    {
-      transactionType: TRANSACTION_TYPE.EXPENSE,
-      amountMinor: toMinor(1200),
-      accountId: bank.accountId,
-      categoryId: category(
-        "Subscription",
-        CATEGORY_TYPE.EXPENSE
-      ).categoryId,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      note: "Monthly subscriptions",
-      frequency: RECURRENCE_FREQUENCY.MONTHLY,
-      interval: 1,
-      dayOfMonth: 5,
-    },
-    {
-      transactionType: TRANSACTION_TYPE.EXPENSE,
-      amountMinor: toMinor(1800),
-      accountId: bank.accountId,
-      categoryId: category(
-        "Bills",
-        CATEGORY_TYPE.EXPENSE
-      ).categoryId,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      note: "Monthly internet and utilities",
-      frequency: RECURRENCE_FREQUENCY.MONTHLY,
-      interval: 1,
-      dayOfMonth: 10,
-    },
-    {
-      transactionType: TRANSACTION_TYPE.INCOME,
-      amountMinor: toMinor(2500),
-      accountId: bank.accountId,
-      categoryId: category(
-        "Freelance",
-        CATEGORY_TYPE.INCOME
-      ).categoryId,
-      categorySource: CATEGORY_SOURCE.DEFAULT,
-      note: "Weekly consulting income",
-      frequency: RECURRENCE_FREQUENCY.WEEKLY,
-      interval: 1,
-      dayOfWeek: now.getDay(),
-    },
-  ];
-
-  const recurringTransactions = [];
-
-  for (const spec of recurringSpecs) {
-    recurringTransactions.push({
-      recurringTransactionId: await nextId(
-        SEQUENCES.recurring,
-        RecurringTransaction,
-        "recurringTransactionId"
-      ),
-      userId: user.userId,
-      ...spec,
-      currency: INR,
-      startDate: dateAt(
-        now.getFullYear(),
-        now.getMonth() - 5,
-        1
-      ),
-      endDate: null,
-      nextRunAt: spec.frequency === RECURRENCE_FREQUENCY.MONTHLY
-        ? dateAt(
-            now.getFullYear(),
-            now.getMonth() + 1,
-            spec.dayOfMonth
-          )
-        : new Date(now.getTime() + 7 * 86400000),
-      lastRunAt: null,
-      timezone: user.timezone || "Asia/Kolkata",
-      dayOfMonth: spec.dayOfMonth ?? null,
-      dayOfWeek: spec.dayOfWeek ?? null,
-      status: RECURRING_STATUS.ACTIVE,
-      generatedCount: 0,
-    });
-  }
-
-  await RecurringTransaction.insertMany(recurringTransactions);
-
-  // --------------------------------------------------
-  // 7. SAVINGS GOALS
-  // --------------------------------------------------
-
-  const goalSpecs = [
-    {
-      name: "Emergency Fund",
-      description: "Build an emergency reserve",
-      targetAmountMinor: toMinor(150000),
-      currentAmountMinor: toMinor(62000),
-      targetDate: dateAt(
-        now.getFullYear() + 1,
-        now.getMonth(),
-        1
-      ),
-    },
-    {
-      name: "New Laptop",
-      description: "Save for a new laptop",
-      targetAmountMinor: toMinor(85000),
-      currentAmountMinor: toMinor(28000),
-      targetDate: dateAt(
-        now.getFullYear(),
-        now.getMonth() + 8,
-        1
-      ),
-    },
-    {
-      name: "Vacation",
-      description: "Holiday savings",
-      targetAmountMinor: toMinor(40000),
-      currentAmountMinor: toMinor(12500),
-      targetDate: dateAt(
-        now.getFullYear(),
-        now.getMonth() + 5,
-        1
-      ),
-    },
-  ];
-
-  const goals = [];
-
-  for (const spec of goalSpecs) {
-    goals.push({
-      goalId: await nextId(
-        SEQUENCES.goal,
-        SavingsGoal,
-        "goalId"
-      ),
-      userId: user.userId,
-      ...spec,
-      currency: INR,
-      status: 0,
-    });
-  }
-
-  await SavingsGoal.insertMany(goals);
-
-  // --------------------------------------------------
-  // 8. SEED COMPLETION MARKER
-  // --------------------------------------------------
-
-  await markerCollection.insertOne({
-    _id: markerId,
+  console.log("Demo data created successfully.");
+  console.log({
     userId: user.userId,
-    email: user.email,
-    version: SEED_VERSION,
-    createdAt: new Date(),
+    accounts: 2,
+    transactions: transactions.length,
+    budgets: 2,
+    savingsGoals: 2,
+    savingsGoalContributions: 1,
+    recurringTransactions: 1,
+    note: "All amounts are INR minor units; goal allocations do not affect account balances.",
   });
+};
 
-  console.log("\nSpendWise demo data created successfully!");
-  console.table({
-    Accounts: accounts.length,
-    Transactions: transactions.length,
-    Budgets: budgets.length,
-    RecurringSchedules: recurringTransactions.length,
-    SavingsGoals: goals.length,
-  });
-}
-
-main()
+seedDemoData()
   .catch((error) => {
-    console.error("Seed failed:", error);
+    console.error("[Demo Seed] Failed:", error.message);
     process.exitCode = 1;
   })
   .finally(async () => {
-    await mongoose.disconnect();
+    await mongoose.disconnect().catch(() => {});
   });

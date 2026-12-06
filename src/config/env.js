@@ -1,7 +1,5 @@
-
 const requiredEnv = [
   "PORT",
-  "CLIENT_URL",
   "MONGODB_URI",
   "JWT_ACCESS_SECRET",
   "JWT_REFRESH_SECRET",
@@ -11,6 +9,10 @@ const validateEnv = () => {
   const missing = requiredEnv.filter(
     (key) => !process.env[key]?.trim()
   );
+
+  if (!process.env.CLIENT_URL?.trim() && !process.env.CLIENT_URLS?.trim()) {
+    missing.push("CLIENT_URL or CLIENT_URLS");
+  }
 
   if (missing.length > 0) {
     throw new Error(
@@ -30,6 +32,11 @@ const validateEnv = () => {
     process.env.JWT_REFRESH_SECRET
   ) {
     throw new Error("Access and refresh secrets must be different");
+  }
+
+  const { getAllowedOrigins } = require("../utils/originUtils");
+  if (getAllowedOrigins().length === 0) {
+    throw new Error("Configure at least one valid frontend origin in CLIENT_URL or CLIENT_URLS");
   }
 };
 
